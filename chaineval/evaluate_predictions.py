@@ -67,6 +67,30 @@ def bag_of_words_cosine(
     return None
 
 
+def _signed_numbers(text: str) -> Dict[int, Tuple[int, str]]:
+    """Map a signed amount's first digit to the position and value of its sign."""
+    signed_amount = (
+        r"(?<![\w.])(?:(?P<leading>[+−-])\s*(?:(?:usd\b|\$)\s*)?"
+        r"|(?:usd\b|\$)\s*(?P<trailing>[+−-])\s*)(?P<number>\d[\d,]*(?:\.\d+)?)"
+    )
+    signs = {}
+    for match in re.finditer(signed_amount, text, re.IGNORECASE):
+        group = "leading" if match.group("leading") else "trailing"
+        preceding = text[:match.start()].rstrip()[-1:]
+        # A sign before the currency marker can be a subtraction operator.
+        if group == "leading":
+            between = text[match.end(group):match.start("number")]
+            if preceding.isdigit() or preceding in (")", "]", "}", "%"):
+                continue
+            if between and between.isspace() and preceding.isalpha():
+                continue
+        # Do not read a range endpoint or a threshold marker as a signed scalar.
+        if text[match.end():match.end() + 1] in ("+", "–", "—"):
+            continue
+        signs[match.start("number")] = (match.start(group), match.group(group))
+    return signs
+
+
 def parse_numeric_value(text: str) -> Optional[float]:
     cleaned = text.replace("~", "").replace("$", "").replace(",", "").strip()
     matches = re.findall(r"[\d.]+", cleaned)
@@ -76,6 +100,11 @@ def parse_numeric_value(text: str) -> Optional[float]:
         value = float(matches[0])
     except ValueError:
         return None
+
+    first_number = re.search(r"[\d.]", text)
+    sign = _signed_numbers(text).get(first_number.start()) if first_number else None
+    if sign and sign[1] in "-−":
+        value = -value
 
     lowered = text.lower()
     if "billion" in lowered:
@@ -88,22 +117,66 @@ def parse_numeric_value(text: str) -> Optional[float]:
 
 
 def extract_final_value(step_text: str) -> Optional[Any]:
-    normalized = re.sub(r"\s+", " ", step_text).strip()
+    normalized = re.sub(r"\s+", " ", step_text).strip().lower()
+    signs = _signed_numbers(normalized)
+    # Keep the existing candidate search and its offsets. Restore the sign only
+    # when that search selects the numeric token bearing it.
+    unsigned = list(normalized)
+    for position, _ in signs.values():
+        unsigned[position] = " "
+    searchable = "".join(unsigned)
+    for match in re.finditer(r"\busd\s*(?P<digit>\d)", searchable):
+        if match.start("digit") in signs:
+            unsigned[match.start():match.start() + 3] = "   "
+    searchable = "".join(unsigned)
+
+    fallback = r"\d[\d,]+(?:\.\d{1,2})?\s*(million|billion|thousand)?"
+    amount = re.compile(r"\d[\d,]*(?:\.\d+)?\s*(?:million|billion|thousand)?")
+    # The splitter can put Answer: on the same line as the last step. Resolve
+    # that explicit value before trying the preceding calculation's equals sign.
+    labels = list(re.finditer(r"\banswer:\**\s*(?:usd\b|\$)?\s*(?=\d)", searchable))
+    if labels:
+        start = labels[-1].end()
+        value = parse_numeric_value(amount.match(searchable, start).group(0))
+        sign = signs.get(start)
+        return -value if value is not None and sign and sign[1] in "-−" else value
 
     patterns = [
-        r"\**Answer:\**\s*.*?(?:USD|\$)?\s*([\d,]+(?:\.\d{1,2})?)",
         r"=\s*(?!.*=)(?:USD|\$)?\s*[\d,]+(?:\.\d{1,2})?\s*(million|billion|thousand)?",
-        r"\d[\d,]+(?:\.\d{1,2})?\s*(million|billion|thousand)?",
+        fallback,
         r"(?<=\n|\.|:)\s*(answer: |final answer: |final answer is: )?"
         r"([\d,]+(?:\.\d{1,2})?\s*(million|billion|thousand)?)",
     ]
 
     for pattern in patterns:
-        matches = list(re.finditer(pattern, normalized.lower()))
+        matches = list(re.finditer(pattern, searchable))
+        if pattern == fallback and signs:
+            # The legacy fallback can start at the decimal digits of a signed
+            # one-digit amount. Treat the full signed amount as one candidate.
+            signed_matches = [
+                amount.match(searchable, start)
+                for start, (_, sign) in signs.items()
+                if sign in "-−"
+            ]
+            matches = [
+                match for match in matches
+                if not any(signed.start() <= match.start() < signed.end()
+                           for signed in signed_matches)
+            ]
+            matches.extend(signed_matches)
         if matches:
-            candidate = matches[-1].group(0)
+            match = max(matches, key=lambda match: match.start())
+            candidate = match.group(0)
+            first_number = re.search(r"[\d.]", candidate)
+            start = match.start() + first_number.start() if first_number else None
+            sign = signs.get(start)
+            if sign:
+                # A signed amount can have more than two decimal places.
+                candidate = amount.match(searchable, start).group(0)
             value = parse_numeric_value(candidate)
-            return value if value is not None else candidate.strip()
+            if value is None:
+                return normalized[match.start():match.end()].strip()
+            return -value if sign and sign[1] in "-−" else value
     return None
 
 
